@@ -1,0 +1,720 @@
+package com.example
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CreditCard
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CreditCard
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.ShoppingBag
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.firebase.configureAppCheck
+import com.example.model.StudioTab
+import com.example.football.KingdomTab
+import com.example.football.ui.FootballKingdomScreen
+import com.example.ui.NeonViewModel
+import com.example.ui.NeonVoiceController
+import com.example.ui.components.NeonAuroraBackground
+import com.example.ui.components.NeonTopHeader
+import com.example.ui.screens.CardsWalletScreen
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import com.example.ui.screens.ChatStudioScreen
+import com.example.ui.screens.EngineMonitorScreen
+import com.example.ui.screens.ExternalAiWebScreen
+import com.example.ui.screens.ExternalAiWebTarget
+import com.example.ui.screens.LocalOpenInAppWeb
+import com.example.ui.screens.LocalOpenMuseHub
+import com.example.ui.screens.ControlsSection
+import com.example.ui.screens.MuseHubScreen
+import com.example.ui.screens.NeonControlsHubScreen
+import com.example.ui.screens.NeonShopScreen
+import com.example.ui.screens.PromptLabScreen
+import com.example.ui.theme.CyberSurface
+import com.example.ui.theme.LocalNeonPalette
+import com.example.ui.theme.MistSlate
+import com.example.ui.theme.NeonAiTheme
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.StarlightWhite
+import com.example.work.NeonNotificationHelper
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private var requestedTabState by mutableStateOf<StudioTab?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
+        configureAppCheck(this, intent)
+        requestedTabState = extractRequestedTab(intent)
+
+        // STEP 2: Enable edge-to-edge display and launch Neon AI Studio
+        enableEdgeToEdge()
+        setContent {
+            val sharedVm: NeonViewModel = viewModel()
+            val isDark by sharedVm.isDarkTheme.collectAsStateWithLifecycle()
+            NeonAiTheme(darkTheme = isDark) {
+                NeonAiApp(
+                    viewModel = sharedVm,
+                    requestedTabFromIntent = requestedTabState,
+                    onConsumedIntentTab = { requestedTabState = null }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractRequestedTab(intent)?.let { requestedTabState = it }
+    }
+
+    private fun extractRequestedTab(intent: Intent?): StudioTab? {
+        val raw = intent?.getStringExtra(NeonNotificationHelper.EXTRA_OPEN_TAB) ?: return null
+        return runCatching { StudioTab.valueOf(raw) }.getOrNull()
+    }
+}
+
+private data class NavDestination(
+    val tab: StudioTab,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val studioDestinations = listOf(
+    NavDestination(
+        tab = StudioTab.STUDIO,
+        labelRes = R.string.tab_chat,
+        selectedIcon = Icons.Filled.AutoAwesome,
+        unselectedIcon = Icons.Outlined.AutoAwesome,
+        testTag = "nav_tab_studio"
+    ),
+    NavDestination(
+        tab = StudioTab.SHOP,
+        labelRes = R.string.tab_shop,
+        selectedIcon = Icons.Filled.ShoppingBag,
+        unselectedIcon = Icons.Outlined.ShoppingBag,
+        testTag = "nav_tab_shop"
+    ),
+    NavDestination(
+        tab = StudioTab.CARDS,
+        labelRes = R.string.tab_cards,
+        selectedIcon = Icons.Filled.CreditCard,
+        unselectedIcon = Icons.Outlined.CreditCard,
+        testTag = "nav_tab_cards"
+    ),
+    NavDestination(
+        tab = StudioTab.LAB,
+        labelRes = R.string.tab_lab,
+        selectedIcon = Icons.Filled.Hub,
+        unselectedIcon = Icons.Outlined.Hub,
+        testTag = "nav_tab_lab"
+    ),
+    NavDestination(
+        tab = StudioTab.ENGINE,
+        labelRes = R.string.tab_engine,
+        selectedIcon = Icons.Filled.Memory,
+        unselectedIcon = Icons.Outlined.Memory,
+        testTag = "nav_tab_engine"
+    )
+)
+
+@Composable
+fun NeonAiApp(
+    viewModel: NeonViewModel = viewModel(),
+    requestedTabFromIntent: StudioTab? = null,
+    onConsumedIntentTab: () -> Unit = {}
+) {
+    val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+    val selectedPersona by viewModel.selectedPersona.collectAsStateWithLifecycle()
+    val routingMode by viewModel.routingMode.collectAsStateWithLifecycle()
+    val membershipTier by viewModel.membershipTier.collectAsStateWithLifecycle()
+    val freePromptsUsed by viewModel.freePromptsUsed.collectAsStateWithLifecycle()
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val streamState by viewModel.chatStreamState.collectAsStateWithLifecycle()
+    val attachedImageUri by viewModel.attachedImageUri.collectAsStateWithLifecycle()
+    val attachedBitmap by viewModel.attachedBitmap.collectAsStateWithLifecycle()
+    val attachedDocument by viewModel.attachedDocument.collectAsStateWithLifecycle()
+    val labPrompt by viewModel.labPrompt.collectAsStateWithLifecycle()
+    val labUiState by viewModel.labUiState.collectAsStateWithLifecycle()
+    val telemetryEvents by viewModel.telemetryEvents.collectAsStateWithLifecycle()
+    val selectedShopCategory by viewModel.selectedShopCategory.collectAsStateWithLifecycle()
+    val cartItems by viewModel.cartItems.collectAsStateWithLifecycle()
+    val savedCards by viewModel.savedCards.collectAsStateWithLifecycle()
+    val selectedCardId by viewModel.selectedCardId.collectAsStateWithLifecycle()
+    val isCheckoutOpen by viewModel.isCheckoutOpen.collectAsStateWithLifecycle()
+    val orderReceipts by viewModel.orderReceipts.collectAsStateWithLifecycle()
+    val shopQuery by viewModel.shopQuery.collectAsStateWithLifecycle()
+    val shopperState by viewModel.shopperState.collectAsStateWithLifecycle()
+    val liveFlightSearchState by viewModel.liveFlightSearchState.collectAsStateWithLifecycle()
+    val selectedLiveOffer by viewModel.selectedLiveOffer.collectAsStateWithLifecycle()
+    val liveFlightCheckoutState by viewModel.liveFlightCheckoutState.collectAsStateWithLifecycle()
+    val aiCouncilState by viewModel.aiCouncilState.collectAsStateWithLifecycle()
+    val backgroundExecutionEnabled by viewModel.backgroundExecutionEnabled.collectAsStateWithLifecycle()
+    val backgroundTasks by viewModel.backgroundTasks.collectAsStateWithLifecycle()
+    val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
+    val autoSpeakEnabled by viewModel.autoSpeakEnabled.collectAsStateWithLifecycle()
+    val memoryEnabled by viewModel.memoryEnabled.collectAsStateWithLifecycle()
+    val requireActionConfirmation by viewModel.requireActionConfirmation.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val customPersonas by viewModel.customPersonas.collectAsStateWithLifecycle()
+    val activeCustomPersonaId by viewModel.activeCustomPersonaId.collectAsStateWithLifecycle()
+    val plannerTasks by viewModel.plannerTasks.collectAsStateWithLifecycle()
+    val activeAgentRun by viewModel.activeAgentRun.collectAsStateWithLifecycle()
+    val openKingdomEvent by viewModel.openKingdomEvent.collectAsStateWithLifecycle()
+    val backendBaseUrl by viewModel.backendBaseUrl.collectAsStateWithLifecycle()
+    val backendStatusState by viewModel.backendStatusState.collectAsStateWithLifecycle()
+    val hasBackendSessionToken by viewModel.hasBackendSessionToken.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val copiedMessage = stringResource(R.string.copied_toast)
+
+    val voiceController = remember(context) { NeonVoiceController(context) }
+    val speakingMessageId by voiceController.speakingMessageId.collectAsStateWithLifecycle()
+    var lastAutoSpokenId by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.release() }
+    }
+
+    LaunchedEffect(messages.size, autoSpeakEnabled) {
+        if (autoSpeakEnabled) {
+            val latest = messages.lastOrNull()
+            if (latest != null && !latest.isUser && latest.id != lastAutoSpokenId) {
+                lastAutoSpokenId = latest.id
+                voiceController.speak(latest.id, latest.text)
+            }
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Even if declined, WorkManager still completes tasks and updates UI on return.
+    }
+
+    LaunchedEffect(context) {
+        viewModel.attachApplicationContext(context)
+        NeonNotificationHelper.ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(requestedTabFromIntent) {
+        if (requestedTabFromIntent != null) {
+            viewModel.selectTab(requestedTabFromIntent)
+            viewModel.syncBackgroundTasks()
+            onConsumedIntentTab()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncBackgroundTasks()
+                viewModel.refreshPendingFlightOrderIfNeeded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    var activeWebTarget by remember { mutableStateOf<ExternalAiWebTarget?>(null) }
+    var isMuseOpen by remember { mutableStateOf(false) }
+    var isFootballKingdomOpen by rememberSaveable { mutableStateOf(false) }
+    var kingdomInitialTab by rememberSaveable { mutableStateOf<KingdomTab?>(null) }
+    var kingdomCoachDraft by remember { mutableStateOf<String?>(null) }
+    var isControlsHubOpen by rememberSaveable { mutableStateOf(false) }
+    var controlsInitialSection by rememberSaveable { mutableStateOf(ControlsSection.PLANNER) }
+    var pendingCouncilTopic by remember { mutableStateOf<String?>(null) }
+    val palette = LocalNeonPalette.current
+
+    LaunchedEffect(openKingdomEvent) {
+        openKingdomEvent?.let { handoff ->
+            kingdomInitialTab = handoff.tab
+            kingdomCoachDraft = handoff.coachDraft
+            isFootballKingdomOpen = true
+            viewModel.consumeOpenKingdomEvent()
+        }
+    }
+
+    // Handle system back on secondary tabs when overlays are closed
+    BackHandler(
+        enabled = !isMuseOpen &&
+            !isFootballKingdomOpen &&
+            !isControlsHubOpen &&
+            activeWebTarget == null &&
+            selectedTab != StudioTab.STUDIO
+    ) {
+        viewModel.selectTab(StudioTab.STUDIO)
+    }
+
+    CompositionLocalProvider(
+        LocalOpenInAppWeb provides { activeWebTarget = it },
+        LocalOpenMuseHub provides { isMuseOpen = true }
+    ) {
+    NeonAuroraBackground {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useRail = maxWidth >= 600.dp
+
+            Scaffold(
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                bottomBar = {
+                    if (!useRail) {
+                        NavigationBar(
+                            containerColor = palette.surface.copy(alpha = 0.96f),
+                            tonalElevation = 0.dp,
+                            modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                        ) {
+                            studioDestinations.forEach { dest ->
+                                val selected = selectedTab == dest.tab
+                                val label = stringResource(dest.labelRes)
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { viewModel.selectTab(dest.tab) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = label
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = palette.accentBlue,
+                                        selectedTextColor = palette.textPrimary,
+                                        indicatorColor = palette.accentBlue.copy(alpha = 0.16f),
+                                        unselectedIconColor = palette.textSecondary,
+                                        unselectedTextColor = palette.textSecondary
+                                    ),
+                                    modifier = Modifier.testTag(dest.testTag)
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (useRail) {
+                        NavigationRail(
+                            containerColor = CyberSurface.copy(alpha = 0.96f),
+                            contentColor = StarlightWhite,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .statusBarsPadding()
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                        ) {
+                            studioDestinations.forEach { dest ->
+                                val selected = selectedTab == dest.tab
+                                val label = stringResource(dest.labelRes)
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { viewModel.selectTab(dest.tab) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = label
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = NeonCyan,
+                                        selectedTextColor = StarlightWhite,
+                                        indicatorColor = NeonCyan.copy(alpha = 0.16f),
+                                        unselectedIconColor = MistSlate,
+                                        unselectedTextColor = MistSlate
+                                    ),
+                                    modifier = Modifier.testTag(dest.testTag)
+                                )
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                    ) {
+                        NeonTopHeader(
+                            routingMode = routingMode,
+                            membershipTier = membershipTier,
+                            freePromptsUsed = freePromptsUsed,
+                            showNewChatAction = selectedTab == StudioTab.STUDIO && messages.isNotEmpty(),
+                            onNewChat = { viewModel.clearChat() },
+                            onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
+                            onOpenMembership = viewModel::openMembershipStore,
+                            isDarkTheme = isDarkTheme,
+                            onToggleTheme = { viewModel.setDarkTheme(!isDarkTheme) },
+                            onOpenControlsHub = {
+                                controlsInitialSection = ControlsSection.PLANNER
+                                isControlsHubOpen = true
+                            },
+                            onOpenFootballKingdom = { isFootballKingdomOpen = true }
+                        )
+
+                        when (selectedTab) {
+                            StudioTab.STUDIO -> ChatStudioScreen(
+                                messages = messages,
+                                streamState = streamState,
+                                selectedPersona = selectedPersona,
+                                starterPrompts = viewModel.starterPrompts,
+                                attachedImageUri = attachedImageUri,
+                                attachedBitmap = attachedBitmap,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
+                                onSelectPersona = viewModel::selectPersona,
+                                onLaunchStarter = viewModel::launchStarter,
+                                onAttachImage = { uri -> viewModel.attachImage(context, uri) },
+                                onClearImage = viewModel::clearAttachedImage,
+                                onSendPrompt = { text -> viewModel.sendChatMessage(text) },
+                                onRetry = viewModel::retryLastMessage,
+                                onCopied = {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(copiedMessage)
+                                    }
+                                },
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                onOpenEngine = { viewModel.selectTab(StudioTab.ENGINE) },
+                                aiCouncilState = aiCouncilState,
+                                onAskAllCouncil = { topic ->
+                                    if (requireActionConfirmation) {
+                                        pendingCouncilTopic = topic
+                                    } else {
+                                        viewModel.askAllAiCouncil(topic)
+                                    }
+                                },
+                                onDismissAiCouncil = viewModel::dismissAiCouncil,
+                                speakingMessageId = speakingMessageId,
+                                onToggleSpeakMessage = { id, text -> voiceController.toggleSpeak(id, text) },
+                                onVoiceError = { err ->
+                                    scope.launch { snackbarHostState.showSnackbar(err) }
+                                },
+                                onOpenFootballKingdom = { isFootballKingdomOpen = true },
+                                onOpenControlsHub = {
+                                    controlsInitialSection = ControlsSection.PLANNER
+                                    isControlsHubOpen = true
+                                },
+                                activeAgentRun = activeAgentRun,
+                                enabledMemoryCount = if (memoryEnabled) memories.count { it.enabled } else 0,
+                                onStartAgentTask = viewModel::startAgentTask,
+                                onApproveAgentStep = viewModel::approveAgentStep,
+                                onSkipAgentStep = viewModel::skipAgentStep,
+                                onRetryAgentStep = viewModel::retryAgentStep,
+                                onDismissAgentRun = viewModel::dismissAgentRun,
+                                onSubmitAgentFlightRoute = viewModel::submitAgentFlightRoute,
+                                attachedDocument = attachedDocument,
+                                onAttachDocument = { uri -> viewModel.attachDocument(context, uri) },
+                                onClearDocument = viewModel::clearAttachedDocument,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.SHOP -> NeonShopScreen(
+                                catalog = viewModel.neonShopCatalog,
+                                selectedCategory = selectedShopCategory,
+                                membershipTier = membershipTier,
+                                cartItems = cartItems,
+                                savedCards = savedCards,
+                                selectedCardId = selectedCardId,
+                                isCheckoutOpen = isCheckoutOpen,
+                                orderReceipts = orderReceipts,
+                                shopQuery = shopQuery,
+                                shopperState = shopperState,
+                                onSelectCategory = viewModel::selectShopCategory,
+                                onQueryChange = viewModel::updateShopQuery,
+                                onAskShopper = viewModel::askNeonShopper,
+                                onAddRecommended = { ids ->
+                                    viewModel.addRecommendedItemsToCart(ids)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added Neon Shop picks to bag")
+                                    }
+                                },
+                                onAddToCart = viewModel::addToCart,
+                                onAddCustomPayment = { payee, ref, cents ->
+                                    viewModel.addCustomPaymentToCart(payee, ref, cents)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added $payee to Neon Bag")
+                                    }
+                                },
+                                onAddCustomFlight = { passenger, from, to, date, cabin, fare, carrierCode ->
+                                    viewModel.addCustomFlightToCart(passenger, from, to, date, cabin, fare, carrierCode)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Added $carrierCode pass preview $from → $to to Neon Bag")
+                                    }
+                                },
+                                onSaveBookedTicket = { passenger, carrierCode, flightNum, from, to, date, pnr, seat, cabin ->
+                                    viewModel.saveBookedAirlineTicket(passenger, carrierCode, flightNum, from, to, date, pnr, seat, cabin)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Saved $carrierCode booking pass (PNR $pnr)")
+                                    }
+                                },
+                                onUpdateCartQuantity = viewModel::updateCartQuantity,
+                                onSelectSavedCard = viewModel::selectSavedCard,
+                                onOpenCardsTab = { viewModel.selectTab(StudioTab.CARDS) },
+                                onOpenCheckout = viewModel::setCheckoutOpen,
+                                onCompleteCheckout = viewModel::completeCheckoutWithSelectedCard,
+                                onPurchaseCompleted = { msg ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
+                                isLiveFlightBackendConfigured = !backendBaseUrl.isNullOrBlank(),
+                                liveFlightSearchState = liveFlightSearchState,
+                                selectedLiveOffer = selectedLiveOffer,
+                                liveFlightCheckoutState = liveFlightCheckoutState,
+                                onSearchLiveFlights = viewModel::searchLiveFlights,
+                                onSelectLiveOffer = viewModel::selectLiveFlightOffer,
+                                onStartLiveCheckout = viewModel::startLiveFlightCheckout,
+                                onVerifyLiveOrder = { viewModel.verifyPendingFlightOrder() },
+                                onDismissLiveCheckoutState = viewModel::dismissLiveFlightCheckoutState,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.CARDS -> CardsWalletScreen(
+                                savedCards = savedCards,
+                                selectedCardId = selectedCardId,
+                                onValidateAndAddCard = { name, number, expiry, cvc ->
+                                    viewModel.validateAndAddCard(name, number, expiry, cvc).isValid
+                                },
+                                onSelectCard = viewModel::selectSavedCard,
+                                onRemoveCard = viewModel::removeSavedCard,
+                                onCardAddedFeedback = { msg ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.LAB -> PromptLabScreen(
+                                prompt = labPrompt,
+                                uiState = labUiState,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
+                                onPromptChange = viewModel::updateLabPrompt,
+                                onGenerate = viewModel::generateBlueprint,
+                                onSendToChat = viewModel::sendBlueprintToChat,
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            StudioTab.ENGINE -> EngineMonitorScreen(
+                                routingMode = routingMode,
+                                selectedPersona = selectedPersona,
+                                membershipTier = membershipTier,
+                                freePromptsUsed = freePromptsUsed,
+                                telemetryEvents = telemetryEvents,
+                                onSelectRoutingMode = viewModel::setRoutingMode,
+                                onSelectPersona = viewModel::selectPersona,
+                                onUpgradeClick = viewModel::openMembershipStore,
+                                backgroundExecutionEnabled = backgroundExecutionEnabled,
+                                backgroundTasks = backgroundTasks,
+                                onToggleBackgroundExecution = viewModel::setBackgroundExecutionEnabled,
+                                onClearFinishedBackgroundTasks = viewModel::clearFinishedBackgroundTasks,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (isFootballKingdomOpen) {
+        FootballKingdomScreen(
+            onClose = {
+                isFootballKingdomOpen = false
+                kingdomInitialTab = null
+                kingdomCoachDraft = null
+            },
+            membershipTier = membershipTier,
+            initialTab = kingdomInitialTab,
+            coachDraft = kingdomCoachDraft,
+            relevantMemories = viewModel::relevantMemories,
+            footballDataClient = viewModel.footballDataClient,
+            onOpenBackendSettings = {
+                isFootballKingdomOpen = false
+                controlsInitialSection = ControlsSection.BACKEND
+                isControlsHubOpen = true
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isControlsHubOpen) {
+        NeonControlsHubScreen(
+            isDarkTheme = isDarkTheme,
+            autoSpeakEnabled = autoSpeakEnabled,
+            memoryEnabled = memoryEnabled,
+            requireActionConfirmation = requireActionConfirmation,
+            memories = memories,
+            customPersonas = customPersonas,
+            activeCustomPersonaId = activeCustomPersonaId,
+            plannerTasks = plannerTasks,
+            onClose = { isControlsHubOpen = false },
+            onToggleDarkTheme = viewModel::setDarkTheme,
+            onToggleAutoSpeak = viewModel::setAutoSpeakEnabled,
+            onToggleMemory = viewModel::setMemoryEnabled,
+            onToggleActionConfirmation = viewModel::setActionConfirmationRequired,
+            onAddMemory = viewModel::addMemory,
+            onUpdateMemory = viewModel::updateMemory,
+            onToggleMemoryItem = viewModel::toggleMemoryItem,
+            onDeleteMemory = viewModel::deleteMemory,
+            onAddCustomPersona = viewModel::addCustomPersona,
+            onSelectCustomPersona = viewModel::selectCustomPersona,
+            onDeleteCustomPersona = viewModel::deleteCustomPersona,
+            onAddPlannerTask = viewModel::addPlannerTask,
+            onTogglePlannerTask = viewModel::togglePlannerTask,
+            onDeletePlannerTask = viewModel::deletePlannerTask,
+            onClearAllLocalData = viewModel::clearAllLocalPreferencesData,
+            onFeedback = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            initialSection = controlsInitialSection,
+            backendBaseUrl = backendBaseUrl,
+            backendStatusState = backendStatusState,
+            hasBackendSessionToken = hasBackendSessionToken,
+            onConnectBackend = viewModel::connectBackend,
+            onDisconnectBackend = viewModel::disconnectBackend,
+            onRefreshBackendStatus = viewModel::refreshBackendStatus,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    pendingCouncilTopic?.let { topic ->
+        AlertDialog(
+            onDismissRequest = { pendingCouncilTopic = null },
+            title = { Text("Run 5-AI Research?") },
+            text = { Text("Neon AI will send this prompt to the 5-AI research council backend:\n\n\"${topic.take(180)}\"") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingCouncilTopic = null
+                    viewModel.askAllAiCouncil(topic)
+                }) {
+                    Text("Approve & Research")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCouncilTopic = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (isMuseOpen) {
+        MuseHubScreen(
+            onClose = { isMuseOpen = false },
+            onOpenTab = { tab -> viewModel.selectTab(tab) },
+            savedCards = savedCards,
+            selectedCardId = selectedCardId,
+            onSelectCard = viewModel::selectSavedCard,
+            onAddCard = { name, number, expiry, cvc ->
+                viewModel.validateAndAddCard(name, number, expiry, cvc).isValid
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    activeWebTarget?.let { target ->
+        ExternalAiWebScreen(
+            target = target,
+            onClose = { activeWebTarget = null },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+    }
+}

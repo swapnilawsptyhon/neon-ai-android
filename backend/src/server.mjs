@@ -1,0 +1,1290 @@
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createAgentIntentService, validateAgentIntentRequest } from './agentIntent.mjs';
+import { createAiCouncilService, validateAiCouncilRequest } from './aiCouncil.mjs';
+import { loadConfig } from './config.mjs';
+import {
+  constantTimeEqualString,
+  generateOrderId,
+  verifyDuffelWebhookSignature,
+  verifyStripeWebhookSignature,
+} from './crypto.mjs';
+import { createDuffelClient, getCarrierCheckInUrl, toPublicOffer } from './duffel.mjs';
+import { createFootballDataClient, FOOTBALL_COMPETITIONS } from './footballData.mjs';
+import { createSecretStore } from './secretStore.mjs';
+import { renderSetupPage } from './setupPage.mjs';
+import { createOrderStore } from './store.mjs';
+import { createStripeClient, summarizeStripePaymentMethod } from './stripe.mjs';
+import {
+  escapeHtml,
+  getUtcTodayIso,
+  isValidOrderId,
+  validateCheckoutRequest,
+  validatePublicHttpsUrl,
+  validateSearchRequest,
+} from './validation.mjs';
+
+const MAX_BODY_BYTES = 1_048_576; // 1 MB
+
+export function toPublicOrder(order) {
+  const passengerName = `${order.traveler?.firstName || ''} ${order.traveler?.lastName || ''}`.trim() || 'Passenger';
+  const safeCheckIn = order.checkInUrl ? validatePublicHttpsUrl(order.checkInUrl) : null;
+  return {
+    orderId: order.orderId,
+    status: order.status,
+    pnrCode: order.pnrCode || '',
+    eTicketNumber: order.eTicketNumber || '',
+    carrierCode: order.offer?.carrierCode || 'UA',
+    carrierName: order.offer?.carrierName || 'Airline',
+    flightNumber: order.offer?.flightNumber || '',
+    originCode: order.offer?.originCode || '',
+    destCode: order.offer?.destCode || '',
+    departureDate: order.offer?.departureDate || '',
+    departureTime: order.offer?.departureTime || '',
+    arrivalTime: order.offer?.arrivalTime || '',
+    cabinClass: order.offer?.cabinClass || 'Economy',
+    passengerName,
+    amountPaidCents: Number(order.amountPaidCents || 0),
+    expectedAmountCents: Number(order.amountCents || 0),
+    currency: order.currency || 'USD',
+    paymentMethodSummary: order.paymentMethodSummary || 'Stripe Hosted Checkout',
+    paymentVerified: Boolean(order.paymentVerified),
+    paymentStatus: order.paymentStatus || '',
+    paymentTransactionId: order.paymentTransactionId || '',
+    ...(safeCheckIn ? { checkInUrl: safeCheckIn } : {}),
+    statusMessage: order.statusMessage || '',
+  };
+}
+
+export function verifyStripeSessionPayment(stripeSession, order) {
+  if (!stripeSession || typeof stripeSession !== 'object') {
+    return { verified: false, outcome: 'PENDING', reason: 'Empty payment provider response.' };
+  }
+  if (order.stripeSessionId && stripeSession.id !== order.stripeSessionId) {
+    return { verified: false, outcome: 'PENDING', reason: 'Payment provider returned a different checkout session.' };
+  }
+  const sessionStatus = String(stripeSession.status || '').trim().toLowerCase();
+  const paymentStatus = String(stripeSession.payment_status || '').trim().toLowerCase();
+  const paymentIntent = stripeSession.payment_intent;
+  const piObj = paymentIntent && typeof paymentIntent === 'object' ? paymentIntent : null;
+  const piStatus = String(piObj?.status || '').trim().toLowerCase();
+  const transactionId = String(piObj?.id || (typeof paymentIntent === 'string' ? paymentIntent : '') || '').trim();
+  const paidAmount = Number(stripeSession.amount_total);
+  const paidCurrency = String(stripeSession.currency || '').trim().toUpperCase();
+  const paymentMethodSummary = summarizeStripePaymentMethod(stripeSession);
+
+  if (sessionStatus === 'expired') {
+    return {
+      verified: false,
+      outcome: 'EXPIRED',
+      paymentStatus: paymentStatus || 'unpaid',
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Checkout session expired before payment completed.',
+    };
+  }
+  if (piStatus === 'canceled') {
+    return {
+      verified: false,
+      outcome: 'FAILED',
+      paymentStatus: 'canceled',
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Payment provider reported the transaction was canceled.',
+    };
+  }
+  if (paymentStatus !== 'paid') {
+    return {
+      verified: false,
+      outcome: 'PENDING',
+      paymentStatus: paymentStatus || 'unpaid',
+      transactionId,
+      paymentMethodSummary,
+      reason: `Payment provider reports status "${paymentStatus || 'unpaid'}", not paid.`,
+    };
+  }
+  if (piStatus && piStatus !== 'succeeded') {
+    return {
+      verified: false,
+      outcome: piStatus === 'requires_payment_method' ? 'FAILED' : 'PENDING',
+      paymentStatus: piStatus,
+      transactionId,
+      paymentMethodSummary,
+      reason: `PaymentIntent status is "${piStatus}", not succeeded.`,
+    };
+  }
+  if (
+    !Number.isSafeInteger(paidAmount) ||
+    paidAmount !== order.amountCents ||
+    !paidCurrency ||
+    paidCurrency !== order.currency
+  ) {
+    return {
+      verified: false,
+      outcome: 'AMOUNT_MISMATCH',
+      paymentStatus: 'paid',
+      amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
+      currency: paidCurrency,
+      transactionId,
+      paymentMethodSummary,
+      reason: 'Paid amount or currency did not match quoted fare; manual review required.',
+    };
+  }
+  return {
+    verified: true,
+    outcome: 'PAID',
+    paymentStatus: 'paid',
+    amountPaidCents: paidAmount,
+    currency: paidCurrency,
+    transactionId,
+    paymentMethodSummary,
+    reason: 'Payment verified directly with Stripe.',
+  };
+}
+
+function createRateLimiter({ limitPerMinute, now, maxKeys = 10_000 }) {
+  const buckets = new Map();
+  let lastSweep = now();
+  return function check(ip) {
+    const current = now();
+    if (current - lastSweep > 60_000) {
+      for (const [key, entry] of buckets.entries()) {
+        if (current - entry.windowStart >= 60_000) buckets.delete(key);
+      }
+      lastSweep = current;
+    }
+    const key = ip || 'unknown';
+    const entry = buckets.get(key);
+    if (!entry || current - entry.windowStart >= 60_000) {
+      if (buckets.size >= maxKeys) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey !== undefined) buckets.delete(oldestKey);
+      }
+      buckets.set(key, { windowStart: current, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= limitPerMinute;
+  };
+}
+
+function createShortTtlSearchCache({ ttlMs = 30_000, maxEntries = 100, now }) {
+  const cache = new Map();
+  return {
+    get(key) {
+      const entry = cache.get(key);
+      if (!entry) return null;
+      if (now() - entry.cachedAtMs >= ttlMs) {
+        cache.delete(key);
+        return null;
+      }
+      return entry.offers;
+    },
+    set(key, offers) {
+      if (cache.size >= maxEntries) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(key, { cachedAtMs: now(), offers });
+    },
+  };
+}
+
+async function readBoundedBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        const err = new Error('Request body exceeded size limit.');
+        err.statusCode = 413;
+        req.destroy();
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function parseJsonBody(rawBuffer) {
+  const text = rawBuffer.toString('utf8').trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    const err = new Error('Invalid JSON request body.');
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function applySecurityAndCorsHeaders(req, res, config) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Cache-Control', 'no-store');
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && config.allowedOrigins.includes(origin.replace(/\/+$/, ''))) {
+    res.setHeader('Access-Control-Allow-Origin', origin.replace(/\/+$/, ''));
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Idempotency-Key');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(body);
+}
+
+function sendHtml(res, statusCode, html, scriptNonce = '') {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  const csp = scriptNonce
+    ? `default-src 'none'; script-src 'nonce-${scriptNonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+    : "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  res.setHeader('Content-Security-Policy', csp);
+  res.end(html);
+}
+
+function renderCheckoutResultPage({
+  title,
+  subtitle,
+  badgeText,
+  accent,
+  orderId,
+  appReturnScheme,
+}) {
+  const safeOrderId = isValidOrderId(orderId) ? escapeHtml(orderId) : '';
+  const safeBadge = escapeHtml(badgeText || 'STATUS CHECK');
+  const safeAccent = /^#[0-9A-Fa-f]{6}$/.test(String(accent || '')) ? accent : '#FFB347';
+  const returnLink = appReturnScheme
+    ? `<a class="btn" href="${escapeHtml(appReturnScheme)}">Return to Neon AI</a>`
+    : '<p class="hint">Close this tab to return to Neon AI and check your booking status.</p>';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtml(title)}</title>
+<style>
+  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background:#090B12; color:#F2F5FA; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:24px; }
+  .card { max-width:440px; width:100%; background:#121726; border:1px solid ${safeAccent}66; border-radius:20px; padding:28px; text-align:center; }
+  .badge { display:inline-block; padding:4px 12px; border-radius:99px; font-size:12px; font-weight:700; letter-spacing:0.06em;
+    color:${safeAccent}; background:${safeAccent}22; border:1px solid ${safeAccent}66; margin-bottom:16px; }
+  h1 { font-size:22px; margin:0 0 10px; }
+  p { color:#B6C2D9; line-height:1.5; font-size:14px; margin:0 0 14px; }
+  .order { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; color:#FFFFFF;
+    background:#0B0E17; border:1px solid #26314A; border-radius:10px; padding:10px; margin:14px 0; }
+  .btn { display:inline-block; margin-top:8px; background:${safeAccent}; color:#090B12; font-weight:700;
+    text-decoration:none; padding:12px 22px; border-radius:12px; }
+  .hint { font-size:13px; color:#95A3BC; margin-top:12px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${safeBadge}</div>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(subtitle)}</p>
+    ${safeOrderId ? `<div class="order">Order ID: ${safeOrderId}</div>` : ''}
+    ${returnLink}
+  </div>
+</body>
+</html>`;
+}
+
+function safeDecodeSegment(raw) {
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+export function createApp({
+  config,
+  secretStore = null,
+  store,
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+} = {}) {
+  const getActiveConfig = () => (secretStore ? secretStore.getEffectiveConfig() : config || loadConfig());
+  const initialConfig = getActiveConfig();
+  const activeStore =
+    store ||
+    createOrderStore({
+      persistDir: initialConfig.orderStoreDir,
+      offerCacheTtlMs: initialConfig.offerCacheTtlMs,
+      now,
+    });
+
+  const allowRate = createRateLimiter({ limitPerMinute: initialConfig.rateLimitPerMinute, now });
+  const allowAuthRate = createRateLimiter({ limitPerMinute: 10, now });
+  const allowAiRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 30), now });
+  const allowCheckoutRate = createRateLimiter({ limitPerMinute: Math.min(initialConfig.rateLimitPerMinute, 15), now });
+  const searchCache = createShortTtlSearchCache({ ttlMs: 30_000, maxEntries: 100, now });
+  const inFlightIssuance = new Set();
+  const inFlightCheckoutKeys = new Set();
+  const startedAtMs = now();
+  let cachedFootballApiKey = '';
+  let cachedFootballBaseUrl = '';
+  let cachedFootballClient = null;
+
+  function getFootballClient(activeConfig) {
+    if (
+      !cachedFootballClient ||
+      cachedFootballApiKey !== activeConfig.football.apiKey ||
+      cachedFootballBaseUrl !== activeConfig.football.baseUrl
+    ) {
+      cachedFootballApiKey = activeConfig.football.apiKey;
+      cachedFootballBaseUrl = activeConfig.football.baseUrl;
+      cachedFootballClient = createFootballDataClient({
+        config: activeConfig.football,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+        now,
+      });
+    }
+    return cachedFootballClient;
+  }
+
+  function buildServices(activeConfig) {
+    return {
+      duffel: createDuffelClient({
+        config: activeConfig.duffel,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      stripe: createStripeClient({
+        config: activeConfig.stripe,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      aiCouncil: createAiCouncilService({
+        aiConfig: activeConfig.ai,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      agentIntent: createAgentIntentService({
+        aiConfig: activeConfig.ai,
+        fetchImpl,
+        timeoutMs: activeConfig.upstreamTimeoutMs,
+      }),
+      football: getFootballClient(activeConfig),
+    };
+  }
+
+  function requireClientAuth(req, res, activeConfig) {
+    if (!activeConfig.backendClientToken) return true;
+    const token = extractBearerToken(req);
+    if (!constantTimeEqualString(token, activeConfig.backendClientToken)) {
+      sendJson(res, 401, { error: 'Unauthorized client token.' });
+      return false;
+    }
+    return true;
+  }
+
+  function requireAdminAuth(req, res, activeConfig) {
+    const token = extractBearerToken(req);
+    if (secretStore && secretStore.verifyAdminAuthToken(token)) return true;
+    if (!activeConfig.adminApiToken) {
+      if (secretStore) {
+        sendJson(res, 401, { error: 'Unauthorized admin session or token.' });
+      } else {
+        sendJson(res, 503, { error: 'Admin endpoint is disabled (ADMIN_API_TOKEN not configured).' });
+      }
+      return false;
+    }
+    if (!constantTimeEqualString(token, activeConfig.adminApiToken)) {
+      sendJson(res, 401, { error: 'Unauthorized admin token.' });
+      return false;
+    }
+    return true;
+  }
+
+  function requireSetupSession(req, res, activeConfig) {
+    if (!secretStore) {
+      sendJson(res, 503, { error: 'Local secret vault is not enabled on this server.' });
+      return false;
+    }
+    const token = extractBearerToken(req);
+    if (secretStore.verifyAdminAuthToken(token)) return true;
+    if (activeConfig.adminApiToken && constantTimeEqualString(token, activeConfig.adminApiToken)) {
+      return true;
+    }
+    sendJson(res, 401, { error: 'Unlock the vault or provide a valid setup session token.' });
+    return false;
+  }
+
+  async function issueAirlineOrder(order, duffel) {
+    if (order.status === 'TICKETED') return order;
+    if (inFlightIssuance.has(order.orderId)) return order;
+    inFlightIssuance.add(order.orderId);
+    try {
+      const issued = await duffel.createOrder({
+        offer: order.offer,
+        traveler: order.traveler,
+      });
+      return activeStore.saveOrder({
+        ...order,
+        status: 'TICKETED',
+        duffelOrderId: issued.duffelOrderId,
+        pnrCode: issued.pnrCode,
+        eTicketNumber: issued.eTicketNumber,
+        checkInUrl: issued.checkInUrl || getCarrierCheckInUrl(order.offer?.carrierCode),
+        statusMessage: 'Airline ticket confirmed and issued.',
+        issuanceError: '',
+      });
+    } catch (err) {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        issuanceError: err?.message || 'Airline order creation failed after payment.',
+        statusMessage:
+          'Payment received. Airline ticketing is pending retry — contact support or retry issuance with your order ID.',
+      });
+    } finally {
+      inFlightIssuance.delete(order.orderId);
+    }
+  }
+
+  async function reconcileOrderWithStripe(order, services) {
+    if (!order || order.status !== 'PENDING_PAYMENT') return order;
+    if (!services.stripe.isConfigured || !order.stripeSessionId) return order;
+    let session;
+    try {
+      session = await services.stripe.retrieveCheckoutSession(order.stripeSessionId);
+    } catch {
+      return order;
+    }
+    const current = activeStore.getOrder(order.orderId);
+    if (current?.status !== 'PENDING_PAYMENT') return current || order;
+    order = current;
+    const result = verifyStripeSessionPayment(session, order);
+    if (result.outcome === 'PAID') {
+      const paidOrder = activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: true,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        amountPaidCents: result.amountPaidCents,
+        paymentMethodSummary: result.paymentMethodSummary,
+        statusMessage: 'Payment verified with Stripe. Issuing airline ticket…',
+      });
+      return await issueAirlineOrder(paidOrder, services.duffel);
+    }
+    if (result.outcome === 'AMOUNT_MISMATCH') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: false,
+        paymentStatus: 'amount_mismatch',
+        paymentTransactionId: result.transactionId,
+        amountPaidCents: result.amountPaidCents || 0,
+        paymentMethodSummary: result.paymentMethodSummary,
+        statusMessage: result.reason,
+      });
+    }
+    if (result.outcome === 'EXPIRED') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'EXPIRED',
+        paymentVerified: false,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        statusMessage: result.reason,
+      });
+    }
+    if (result.outcome === 'FAILED') {
+      return activeStore.saveOrder({
+        ...order,
+        status: 'FAILED',
+        paymentVerified: false,
+        paymentStatus: result.paymentStatus,
+        paymentTransactionId: result.transactionId,
+        statusMessage: result.reason,
+      });
+    }
+    return activeStore.saveOrder({
+      ...order,
+      paymentVerified: false,
+      paymentStatus: result.paymentStatus,
+      statusMessage: result.reason,
+    });
+  }
+
+  async function handleStripeWebhook(req, res, activeConfig, services) {
+    const rawBody = await readBoundedBody(req);
+    const verification = verifyStripeWebhookSignature({
+      rawBody,
+      signatureHeader: req.headers['stripe-signature'],
+      webhookSecret: activeConfig.stripe.webhookSecret,
+      nowMs: now(),
+    });
+    if (!verification.valid) {
+      return sendJson(res, 400, { error: verification.reason });
+    }
+
+    const event = parseJsonBody(rawBody);
+    const eventId = String(event?.id || '').trim();
+    const eventType = String(event?.type || '').trim();
+    if (!eventId || !eventType) {
+      return sendJson(res, 400, { error: 'Malformed Stripe event payload.' });
+    }
+    if (activeStore.hasProcessedEvent(eventId)) {
+      return sendJson(res, 200, { received: true, duplicate: true });
+    }
+
+    const obj = event?.data?.object || {};
+    const orderIdFromMeta = String(obj?.metadata?.order_id || obj?.client_reference_id || '').trim();
+    const sessionId = String(obj?.id || '').trim();
+    let order =
+      (orderIdFromMeta && isValidOrderId(orderIdFromMeta) ? activeStore.getOrder(orderIdFromMeta) : null) ||
+      (sessionId ? activeStore.getOrderByStripeSessionId(sessionId) : null);
+
+    if (!order) {
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, ignored: true });
+    }
+
+    if (!sessionId || order.stripeSessionId !== sessionId) {
+      // A provider event may arrive while a session is being saved. Let Stripe retry.
+      if (order.status === 'CHECKOUT_CREATING') {
+        return sendJson(res, 503, { error: 'Checkout session is being saved; retry webhook.' });
+      }
+      return sendJson(res, 400, { error: 'Stripe session does not match this order.' });
+    }
+    if (order.paymentVerified || order.status === 'TICKETED' || order.status === 'CANCELLED') {
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, status: order.status });
+    }
+
+    if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
+      if (obj.payment_status !== 'paid') {
+        activeStore.saveOrder({
+          ...order,
+          status: 'PENDING_PAYMENT',
+          paymentVerified: false,
+          paymentStatus: String(obj.payment_status || 'unpaid'),
+          statusMessage: 'Awaiting verified paid settlement from payment provider.',
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'PENDING_PAYMENT' });
+      }
+
+      const paidAmount = Number(obj.amount_total);
+      const paidCurrency = String(obj.currency || '').trim().toUpperCase();
+      if (
+        !Number.isSafeInteger(paidAmount) ||
+        paidAmount !== order.amountCents ||
+        !paidCurrency ||
+        paidCurrency !== order.currency
+      ) {
+        const flagged = activeStore.saveOrder({
+          ...order,
+          status: 'PAID_ISSUING',
+          paymentVerified: false,
+          paymentStatus: 'amount_mismatch',
+          amountPaidCents: Number.isSafeInteger(paidAmount) ? paidAmount : 0,
+          paymentMethodSummary: summarizeStripePaymentMethod(obj),
+          statusMessage: 'Paid amount or currency did not match quoted fare; manual review required.',
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          orderId: flagged.orderId,
+          status: flagged.status,
+          flagged: true,
+        });
+      }
+
+      if (!services.stripe.isConfigured) {
+        return sendJson(res, 503, { error: 'Stripe verification is unavailable. Retry webhook after configuration is restored.' });
+      }
+      let providerSession;
+      try {
+        providerSession = await services.stripe.retrieveCheckoutSession(sessionId);
+      } catch {
+        return sendJson(res, 502, { error: 'Unable to verify payment session with Stripe; retry webhook.' });
+      }
+      const current = activeStore.getOrder(order.orderId);
+      if (current?.paymentVerified || current?.status === 'TICKETED' || current?.status === 'CANCELLED') {
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, { received: true, status: current.status });
+      }
+      if (providerSession?.id !== sessionId) {
+        return sendJson(res, 502, { error: 'Stripe returned a different checkout session; retry webhook.' });
+      }
+      const verifiedResult = verifyStripeSessionPayment(providerSession, order);
+      if (verifiedResult.outcome === 'AMOUNT_MISMATCH') {
+        const flagged = activeStore.saveOrder({
+          ...order,
+          status: 'PAID_ISSUING',
+          paymentVerified: false,
+          paymentStatus: 'amount_mismatch',
+          paymentTransactionId: verifiedResult.transactionId,
+          amountPaidCents: verifiedResult.amountPaidCents || 0,
+          paymentMethodSummary: verifiedResult.paymentMethodSummary,
+          statusMessage: verifiedResult.reason,
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          orderId: flagged.orderId,
+          status: flagged.status,
+          flagged: true,
+        });
+      }
+      if (!verifiedResult.verified) {
+        const nextStatus =
+          verifiedResult.outcome === 'EXPIRED'
+            ? 'EXPIRED'
+            : verifiedResult.outcome === 'FAILED'
+              ? 'FAILED'
+              : 'PENDING_PAYMENT';
+        activeStore.saveOrder({
+          ...order,
+          status: nextStatus,
+          paymentVerified: false,
+          paymentStatus: verifiedResult.paymentStatus,
+          paymentTransactionId: verifiedResult.transactionId,
+          statusMessage: verifiedResult.reason,
+        });
+        activeStore.markEventProcessed(eventId);
+        return sendJson(res, 200, {
+          received: true,
+          orderId: order.orderId,
+          status: nextStatus,
+          verified: false,
+        });
+      }
+
+      order = activeStore.saveOrder({
+        ...order,
+        status: 'PAID_ISSUING',
+        paymentVerified: true,
+        paymentStatus: verifiedResult.paymentStatus,
+        paymentTransactionId: verifiedResult.transactionId,
+        amountPaidCents: verifiedResult.amountPaidCents,
+        paymentMethodSummary: verifiedResult.paymentMethodSummary,
+        statusMessage: 'Payment verified. Issuing airline ticket…',
+      });
+
+      const updated = await issueAirlineOrder(order, services.duffel);
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, {
+        received: true,
+        orderId: updated.orderId,
+        status: updated.status,
+        verified: true,
+      });
+    }
+
+    if (eventType === 'checkout.session.expired') {
+      if (order.status === 'PENDING_PAYMENT') {
+        activeStore.saveOrder({
+          ...order,
+          status: 'EXPIRED',
+          statusMessage: 'Checkout session expired before payment completed.',
+        });
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'EXPIRED' });
+    }
+
+    if (eventType === 'checkout.session.async_payment_failed') {
+      if (order.status !== 'TICKETED') {
+        activeStore.saveOrder({
+          ...order,
+          status: 'FAILED',
+          statusMessage: 'Payment failed during settlement.',
+        });
+      }
+      activeStore.markEventProcessed(eventId);
+      return sendJson(res, 200, { received: true, orderId: order.orderId, status: 'FAILED' });
+    }
+
+    activeStore.markEventProcessed(eventId);
+    return sendJson(res, 200, { received: true, unhandledEvent: eventType });
+  }
+
+  async function handleDuffelWebhook(req, res, activeConfig) {
+    const rawBody = await readBoundedBody(req);
+    const verification = verifyDuffelWebhookSignature({
+      rawBody,
+      signatureHeader: req.headers['x-duffel-signature'],
+      webhookSecret: activeConfig.duffel.webhookSecret,
+      nowMs: now(),
+    });
+    if (!verification.valid) {
+      return sendJson(res, 400, { error: verification.reason });
+    }
+    const event = parseJsonBody(rawBody);
+    const eventId = String(event?.id || '').trim();
+    if (!eventId) return sendJson(res, 400, { error: 'Malformed Duffel webhook event.' });
+    if (activeStore.hasProcessedEvent(`duffel_${eventId}`)) {
+      return sendJson(res, 200, { received: true, duplicate: true });
+    }
+
+    const eventType = String(event?.type || '').trim();
+    const duffelOrderId = String(event?.data?.id || event?.data?.object?.id || '').trim();
+    const order = duffelOrderId ? activeStore.getOrderByDuffelOrderId(duffelOrderId) : null;
+    if (order) {
+      if (eventType === 'order.cancelled') {
+        activeStore.saveOrder({
+          ...order,
+          status: 'CANCELLED',
+          statusMessage: 'Airline order was cancelled.',
+        });
+      } else if (eventType === 'order.airline_initiated_change_detected') {
+        activeStore.saveOrder({
+          ...order,
+          statusMessage: 'Airline updated your itinerary — check carrier manage-booking page.',
+        });
+      }
+    }
+    activeStore.markEventProcessed(`duffel_${eventId}`);
+    return sendJson(res, 200, { received: true });
+  }
+
+  async function handler(req, res) {
+    const activeConfig = getActiveConfig();
+    const services = buildServices(activeConfig);
+    applySecurityAndCorsHeaders(req, res, activeConfig);
+
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || '/', 'http://localhost');
+    const pathname = url.pathname;
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+      req.socket?.remoteAddress ||
+      'unknown';
+
+    try {
+      // Non-env-variable encrypted secret setup dashboard & API
+      if (req.method === 'GET' && pathname === '/setup') {
+        const { html, nonce } = renderSetupPage();
+        return sendHtml(res, 200, html, nonce);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/setup/status') {
+        if (!secretStore) {
+          return sendJson(res, 200, {
+            vaultState: 'disabled',
+            envAdminOverride: Boolean(activeConfig.adminApiToken),
+            fileDirsConfigured: false,
+            items: [],
+          });
+        }
+        return sendJson(res, 200, secretStore.getPublicStatus());
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/claim') {
+        if (!allowAuthRate(clientIp)) {
+          return sendJson(res, 429, { error: 'Too many setup attempts. Please wait a minute.' });
+        }
+        if (!secretStore) {
+          return sendJson(res, 503, { error: 'Local secret vault is not enabled on this server.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const session = secretStore.claimAdmin(body?.passphrase);
+        return sendJson(res, 201, session);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/unlock') {
+        if (!allowAuthRate(clientIp)) {
+          return sendJson(res, 429, { error: 'Too many unlock attempts. Please wait a minute.' });
+        }
+        if (!secretStore) {
+          return sendJson(res, 503, { error: 'Local secret vault is not enabled on this server.' });
+        }
+        const body = parseJsonBody(await readBoundedBody(req));
+        const session = secretStore.unlockVault(body?.passphrase);
+        return sendJson(res, 200, session);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/secrets') {
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const result = secretStore.updateSecrets(body?.updates);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/setup/lock') {
+        if (!requireSetupSession(req, res, activeConfig)) return;
+        secretStore.lockVault();
+        return sendJson(res, 200, { ok: true, vaultState: secretStore.getVaultState() });
+      }
+
+      // Health & configuration status (booleans only, never leaks secrets)
+      if (req.method === 'GET' && (pathname === '/health' || pathname === '/v1/status')) {
+        const aiCouncilStatus = services.aiCouncil.getStatus();
+        const aiCouncilReadyCount = Object.values(aiCouncilStatus).filter(Boolean).length;
+        const publicUrlOk = Boolean(validatePublicHttpsUrl(activeConfig.publicBaseUrl));
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'neon-ai-backend',
+          version: '1.0.0',
+          uptimeSeconds: Math.max(0, Math.floor((now() - startedAtMs) / 1000)),
+          serverTimeIso: new Date(now()).toISOString(),
+          vaultState: secretStore ? secretStore.getVaultState() : 'disabled',
+          flights: {
+            duffelConfigured: services.duffel.isConfigured,
+            stripeConfigured: services.stripe.isConfigured,
+            stripeWebhookConfigured: Boolean(activeConfig.stripe.webhookSecret),
+            duffelWebhookConfigured: Boolean(activeConfig.duffel.webhookSecret),
+            publicBaseUrlConfigured: publicUrlOk,
+            persistentStoreEnabled: Boolean(activeStore.storeFilePath),
+            clientAuthEnabled: Boolean(activeConfig.backendClientToken),
+          },
+          aiCouncil: aiCouncilStatus,
+          aiIntent: {
+            configured: services.agentIntent.isConfigured,
+            model: activeConfig.ai.geminiModel,
+          },
+          footballData: {
+            configured: services.football.isConfigured,
+            provider: 'football-data.org',
+            competitions: FOOTBALL_COMPETITIONS.map((c) => c.code),
+          },
+          readiness: {
+            flightBookingReady:
+              services.duffel.isConfigured && services.stripe.isConfigured && publicUrlOk,
+            aiCouncilReadyCount,
+            aiIntentReady: services.agentIntent.isConfigured,
+            footballDataReady: services.football.isConfigured,
+          },
+        });
+      }
+
+      // Stripe Checkout redirect landing pages (XSS-safe HTML, verified against provider status)
+      if (req.method === 'GET' && pathname === '/v1/flights/checkout/return') {
+        const orderId = url.searchParams.get('order_id') || '';
+        const querySessionId = String(url.searchParams.get('session_id') || '').trim();
+        let order = isValidOrderId(orderId) ? activeStore.getOrder(orderId) : null;
+        if (order && querySessionId && order.stripeSessionId && querySessionId !== order.stripeSessionId) {
+          return sendHtml(
+            res,
+            400,
+            renderCheckoutResultPage({
+              title: 'Verification Mismatch',
+              subtitle:
+                'The checkout session did not match this order. Return to Neon AI to check your real order status before retrying.',
+              badgeText: 'UNVERIFIED RETURN',
+              accent: '#FF6B6B',
+              orderId,
+              appReturnScheme: activeConfig.appReturnScheme,
+            })
+          );
+        }
+        if (order && order.status === 'PENDING_PAYMENT') {
+          order = await reconcileOrderWithStripe(order, services);
+        }
+
+        let title = 'Payment Verification Pending';
+        let subtitle =
+          'We have not yet confirmed a completed payment from the provider. Return to Neon AI and tap Verify PNR to check live status.';
+        let badgeText = 'NOT YET CONFIRMED';
+        let accent = '#FFB347';
+
+        if (order) {
+          if (order.status === 'TICKETED' && order.paymentVerified) {
+            title = 'Payment Verified & Ticketed';
+            subtitle =
+              'The payment provider confirmed your charge and your airline ticket is issued. Return to Neon AI to view your PNR receipt.';
+            badgeText = 'PAYMENT VERIFIED';
+            accent = '#3DF5B0';
+          } else if (order.status === 'PAID_ISSUING' && order.paymentVerified) {
+            title = 'Payment Verified';
+            subtitle =
+              'Stripe confirmed your payment and we are issuing your airline ticket. Return to Neon AI and tap Verify PNR shortly.';
+            badgeText = 'PAYMENT VERIFIED';
+            accent = '#3DF5B0';
+          } else if (order.status === 'PAID_ISSUING' && !order.paymentVerified) {
+            title = 'Payment Under Review';
+            subtitle = order.statusMessage || 'Amount or currency did not match the quoted fare; ticket issuance is paused.';
+            badgeText = 'VERIFICATION REQUIRED';
+            accent = '#FF6B6B';
+          } else if (order.status === 'EXPIRED') {
+            title = 'Checkout Expired';
+            subtitle = 'This checkout session expired before payment completed. No ticket was issued.';
+            badgeText = 'SESSION EXPIRED';
+            accent = '#FF6B6B';
+          } else if (order.status === 'FAILED' || order.status === 'CANCELLED') {
+            title = 'Payment Not Completed';
+            subtitle = order.statusMessage || 'The payment provider did not complete this transaction.';
+            badgeText = 'PAYMENT FAILED';
+            accent = '#FF6B6B';
+          }
+        }
+
+        return sendHtml(
+          res,
+          200,
+          renderCheckoutResultPage({
+            title,
+            subtitle,
+            badgeText,
+            accent,
+            orderId,
+            appReturnScheme: activeConfig.appReturnScheme,
+          })
+        );
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/flights/checkout/cancel') {
+        const orderId = url.searchParams.get('order_id') || '';
+        return sendHtml(
+          res,
+          200,
+          renderCheckoutResultPage({
+            title: 'Checkout Closed',
+            subtitle: 'This page does not verify whether payment completed. Check your order in Neon AI before trying to pay again.',
+            badgeText: 'CHECKOUT PAUSED',
+            accent: '#FFB347',
+            orderId,
+            appReturnScheme: activeConfig.appReturnScheme,
+          })
+        );
+      }
+
+      // Provider webhooks (signature-authenticated)
+      if (req.method === 'POST' && pathname === '/v1/webhooks/stripe') {
+        return await handleStripeWebhook(req, res, activeConfig, services);
+      }
+      if (req.method === 'POST' && pathname === '/v1/webhooks/duffel') {
+        return await handleDuffelWebhook(req, res, activeConfig);
+      }
+
+      // Rate limit API endpoints
+      if (!allowRate(clientIp)) {
+        res.setHeader('Retry-After', '60');
+        return sendJson(res, 429, { error: 'Too many requests. Please slow down and try again.' });
+      }
+
+      // 1) Live flight offer search (short-TTL cache reduces duplicate upstream calls)
+      if (req.method === 'POST' && pathname === '/v1/flights/offers/search') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateSearchRequest(body, { todayIso: getUtcTodayIso(now()) });
+        if (error) return sendJson(res, 400, { error });
+
+        const cacheKey = JSON.stringify([
+          value.originCode,
+          value.destCode,
+          value.departureDate,
+          value.returnDate || '',
+          value.cabinClass,
+          value.adults,
+          value.preferredCarrierCode || '',
+        ]);
+        const cachedOffers = searchCache.get(cacheKey);
+        const offers = cachedOffers || (await services.duffel.searchOffers(value));
+        if (!cachedOffers) {
+          searchCache.set(cacheKey, offers);
+        }
+        for (const offer of offers) {
+          activeStore.cacheOffer(offer);
+        }
+        return sendJson(res, 200, {
+          offers: offers.map(toPublicOffer),
+          cached: Boolean(cachedOffers),
+        });
+      }
+
+      // 2) Create hosted Stripe Checkout session (authoritative Duffel fare only)
+      if (req.method === 'POST' && pathname === '/v1/flights/checkout') {
+        if (!allowCheckoutRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many checkout requests. Please wait a minute before retrying.' });
+        }
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const idempotencyHeader = req.headers['idempotency-key'];
+        const { value, error } = validateCheckoutRequest(body, idempotencyHeader, {
+          todayIso: getUtcTodayIso(now()),
+        });
+        if (error) return sendJson(res, 400, { error });
+
+        const key = value.idempotencyKey;
+        if (key && inFlightCheckoutKeys.has(key)) {
+          return sendJson(res, 409, { error: 'Checkout is still being prepared. Retry this same request shortly.' });
+        }
+        if (key) inFlightCheckoutKeys.add(key);
+
+        try {
+          let order = key ? activeStore.getOrderByIdempotencyKey(key) : null;
+          if (order && (order.offerId !== value.offerId ||
+              Object.keys({ ...order.traveler, ...value.traveler }).some((field) =>
+                order.traveler?.[field] !== value.traveler[field]))) {
+            return sendJson(res, 409, { error: 'This checkout key was already used with different booking details.' });
+          }
+          const offer = order?.offer || activeStore.getCachedOffer(value.offerId) ||
+            await services.duffel.getOffer(value.offerId);
+          if (offer.offerId !== value.offerId || !offer.checkoutSupported) {
+            return sendJson(res, 422, { error: 'This fare cannot be booked through Neon. Check the fare directly with the airline.' });
+          }
+          if (value.reviewedFare && (value.reviewedFare.amountCents !== offer.totalAmountCents ||
+              value.reviewedFare.currency !== offer.currency)) {
+            return sendJson(res, 409, { error: 'The fare changed. Search again and review the updated price.' });
+          }
+          function reply(statusCode, booking) {
+            return sendJson(res, statusCode, {
+              orderId: booking.orderId,
+              offerId: booking.offerId,
+              checkoutUrl: booking.checkoutUrl,
+              amountCents: booking.amountCents,
+              currency: booking.currency,
+              expiresAtIso: booking.expiresAtIso || '',
+              status: booking.status,
+            });
+          }
+          if (order?.checkoutUrl) return reply(200, order);
+          if (!services.stripe.isConfigured || !services.duffel.isConfigured ||
+              !validatePublicHttpsUrl(order?.checkoutBaseUrl ?? activeConfig.publicBaseUrl)) {
+            return sendJson(res, 503, { error: 'Secure airline checkout is not configured.' });
+          }
+          if (offer.expiresAtIso && Date.parse(offer.expiresAtIso) <= now()) {
+            return sendJson(res, 409, { error: 'The fare expired. Search again and review a new fare.' });
+          }
+          // Stay within Stripe's idempotency key retention window when recovering a lost response.
+          if (order && now() - Date.parse(order.createdAtIso) >= 23 * 60 * 60 * 1000) {
+            return sendJson(res, 409, { error: 'Could not recover this checkout. Contact support before starting another payment.' });
+          }
+          if (!order) {
+            order = {
+              orderId: generateOrderId(),
+              offerId: offer.offerId,
+              idempotencyKey: key || '',
+              status: 'CHECKOUT_CREATING',
+              amountCents: offer.totalAmountCents,
+              amountPaidCents: 0,
+              currency: offer.currency,
+              offer,
+              traveler: value.traveler,
+              checkoutBaseUrl: activeConfig.publicBaseUrl,
+              paymentMethodSummary: 'Stripe Hosted Checkout',
+              pnrCode: '',
+              eTicketNumber: '',
+              checkInUrl: offer.checkInUrl || getCarrierCheckInUrl(offer.carrierCode),
+              statusMessage: 'Preparing secure checkout.',
+              createdAtIso: new Date(now()).toISOString(),
+            };
+            // Persist the order reference before Stripe sees it, so a retry sends the same payload.
+            if (key) order = activeStore.saveOrder(order);
+          }
+          const session = await services.stripe.createCheckoutSession({
+            orderId: order.orderId,
+            offer,
+            traveler: order.traveler,
+            publicBaseUrl: order.checkoutBaseUrl,
+            idempotencyKey: key || `checkout_${order.orderId}`,
+          });
+          const ready = activeStore.saveOrder({
+            ...order,
+            status: 'PENDING_PAYMENT',
+            stripeSessionId: session.sessionId,
+            checkoutUrl: session.checkoutUrl,
+            expiresAtIso: session.expiresAtIso,
+            statusMessage: 'Complete payment in the secure Stripe Checkout window.',
+          });
+          return reply(201, ready);
+        } finally {
+          if (key) inFlightCheckoutKeys.delete(key);
+        }
+      }
+
+      // 3) Admin retry issuance for paid orders where carrier ticketing failed transiently
+      const retryMatch = pathname.match(/^\/v1\/flights\/orders\/([^/]+)\/retry-issue$/);
+      if (req.method === 'POST' && retryMatch) {
+        if (!requireAdminAuth(req, res, activeConfig)) return;
+        const orderId = safeDecodeSegment(retryMatch[1]);
+        if (!orderId || !isValidOrderId(orderId)) return sendJson(res, 400, { error: 'Invalid order identifier.' });
+        const order = activeStore.getOrder(orderId);
+        if (!order) return sendJson(res, 404, { error: 'Order not found.' });
+        if (order.status !== 'PAID_ISSUING') {
+          return sendJson(res, 409, {
+            error: `Order status ${order.status} is not eligible for ticketing retry.`,
+          });
+        }
+        if (!order.paymentVerified || order.amountPaidCents !== order.amountCents) {
+          return sendJson(res, 409, {
+            error: 'Payment is not verified or paid amount does not match quoted fare; cannot auto-issue ticket.',
+          });
+        }
+        const updated = await issueAirlineOrder(order, services.duffel);
+        return sendJson(res, 200, toPublicOrder(updated));
+      }
+
+      // 4) Poll order status & confirmed PNR (reconciles pending orders directly with Stripe, PII scrubbed)
+      const orderMatch = pathname.match(/^\/v1\/flights\/orders\/([^/]+)$/);
+      if (req.method === 'GET' && orderMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const orderId = safeDecodeSegment(orderMatch[1]);
+        if (!orderId || !isValidOrderId(orderId)) return sendJson(res, 400, { error: 'Invalid order identifier.' });
+        let order = activeStore.getOrder(orderId);
+        if (!order) return sendJson(res, 404, { error: 'Flight order not found.' });
+        if (order.status === 'PENDING_PAYMENT') {
+          order = await reconcileOrderWithStripe(order, services);
+        }
+        return sendJson(res, 200, toPublicOrder(order));
+      }
+
+      // 5) Optional 5-platform AI Council backend endpoint
+      if (req.method === 'POST' && pathname === '/v1/ai/council') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI research requests. Please wait a minute.' });
+        }
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateAiCouncilRequest(body);
+        if (error) return sendJson(res, 400, { error });
+        const result = await services.aiCouncil.runCouncil(value);
+        return sendJson(res, 200, result);
+      }
+
+      // 6) Backend Gemini structured JSON intent classification endpoint
+      if (req.method === 'POST' && pathname === '/v1/ai/intent') {
+        if (!allowAiRate(clientIp)) {
+          res.setHeader('Retry-After', '60');
+          return sendJson(res, 429, { error: 'Too many AI intent requests. Please wait a minute.' });
+        }
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const body = parseJsonBody(await readBoundedBody(req));
+        const { value, error } = validateAgentIntentRequest(body, { todayIso: getUtcTodayIso(now()) });
+        if (error) return sendJson(res, 400, { error });
+        const result = await services.agentIntent.classifyIntent(value);
+        return sendJson(res, 200, result);
+      }
+
+      // 7) Live football data endpoints (football-data.org v4 proxy; never fabricates scores)
+      if (req.method === 'GET' && pathname === '/v1/football/competitions') {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        return sendJson(res, 200, {
+          configured: services.football.isConfigured,
+          provider: 'football-data.org',
+          competitions: FOOTBALL_COMPETITIONS,
+        });
+      }
+
+      const standingsMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/standings$/);
+      if (req.method === 'GET' && standingsMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const code = safeDecodeSegment(standingsMatch[1]);
+        if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
+        const result = await services.football.getStandings(code);
+        return sendJson(res, 200, result);
+      }
+
+      const matchesMatch = pathname.match(/^\/v1\/football\/competitions\/([^/]+)\/matches$/);
+      if (req.method === 'GET' && matchesMatch) {
+        if (!requireClientAuth(req, res, activeConfig)) return;
+        const code = safeDecodeSegment(matchesMatch[1]);
+        if (!code) return sendJson(res, 400, { error: 'Invalid competition code.' });
+        const status = url.searchParams.get('status') || '';
+        const result = await services.football.getMatches(code, { status });
+        return sendJson(res, 200, result);
+      }
+
+      return sendJson(res, 404, { error: 'Endpoint not found.' });
+    } catch (err) {
+      const status =
+        Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode <= 599
+          ? err.statusCode
+          : 500;
+      const safeMessage =
+        status >= 500 && activeConfig.nodeEnv === 'production'
+          ? 'Internal server error.'
+          : err?.message || 'Unexpected server error.';
+      return sendJson(res, status, { error: safeMessage });
+    }
+  }
+
+  return http.createServer((req, res) => {
+    handler(req, res).catch(() => {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: 'Internal server error.' });
+      }
+    });
+  });
+}
+
+// Start standalone HTTP server when executed directly (works with ZERO environment variables).
+const currentFile = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === currentFile) {
+  const backendRoot = path.resolve(path.dirname(currentFile), '..');
+  const dataDir = String(process.env.ORDER_STORE_DIR || '').trim() || path.resolve(backendRoot, 'data');
+  const secretFileDirs = [
+    String(process.env.SECRETS_DIR || '').trim(),
+    path.resolve(backendRoot, 'secrets'),
+    '/run/secrets',
+  ].filter(Boolean);
+  const secretStore = createSecretStore({
+    vaultDir: dataDir,
+    secretFileDirs,
+    baseEnv: process.env,
+  });
+  const bootConfig = secretStore.getEffectiveConfig();
+  const store = createOrderStore({
+    persistDir: dataDir,
+    offerCacheTtlMs: bootConfig.offerCacheTtlMs,
+  });
+  const server = createApp({ secretStore, store });
+  server.listen(bootConfig.port, bootConfig.host, () => {
+    console.log(
+      JSON.stringify({
+        event: 'server_started',
+        host: bootConfig.host,
+        port: bootConfig.port,
+        vaultState: secretStore.getVaultState(),
+        setupUrl: `/setup`,
+        duffelConfigured: Boolean(bootConfig.duffel.accessToken),
+        stripeConfigured: Boolean(bootConfig.stripe.secretKey),
+        webhookConfigured: Boolean(bootConfig.stripe.webhookSecret),
+      })
+    );
+  });
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      server.close(() => process.exit(0));
+    });
+  }
+}
